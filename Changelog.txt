@@ -1,3 +1,30 @@
+**v0.5.0**
+
+- Updated for KSP 1.12.5
+- Added a page to the Alt+F12 menu, which can queue exports for several bodies at once
+- Added support for several processor cores, including planet packs made with Kopernicus
+- Added images with 16 bits per channel, with the parameter 'bitDepth'
+- Added height maps for the VertexHeightMap16 and VertexHeightMap24 of Kopernicus Expansion, with the parameters 'vertexHeightMap16' and 'vertexHeightMap24'
+- Added parameter 'level' to the node 'Maps', for Leaflet zoom levels
+- Added settings 'autoRun', 'useCores' and 'frameTime'
+- Exports no longer freeze the game
+- Exports get a number instead of replacing older files
+- Maps can be up to 16384 x 8192 as a single image
+- Maps line up with the textures of the game by default, with 'flipH' on and a 'LONoffset' of -90 (except for Leaflet and maps with shaded relief)
+- 'printTile', 'printFrom' and 'printTo' use the numbers in the names of the files, also for flipped maps
+- Saved jobs only run at the main menu if 'autoRun' is on (off by default)
+- Fixed Leaflet exports failing because of missing folders
+- Fixed satellite maps overwriting each other in Leaflet exports
+- Fixed satellite maps ignoring flipH and flipV
+- Fixed maps with flipH being one pixel away from the textures of the game
+- Fixed flat lines between the tiles of normal and slope maps
+- Fixed AltitudeColor carrying over into later maps
+- Fixed biome maps without other maps stopping the jobs after them
+- Fixed renders changing the look of the planet in the game
+- Fixed renders without relief being lit from the side
+- Fixed Info.txt showing the water coverage of another body
+
+
 **v0.4.0**
 
 - Added Debug Tools

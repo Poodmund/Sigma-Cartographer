@@ -1,327 +1,182 @@
-﻿using System.IO;
+﻿using System;
+using System.Collections;
+using System.IO;
 using System.Linq;
+using System.Reflection;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 
 namespace SigmaCartographerPlugin
 {
-    internal static class PlanetRenderer
+    /// <summary> Takes a picture of a body as seen from space. </summary>
+    internal class PlanetRenderer : Job
     {
-        static ConfigNode settings = null;
-        static CelestialBody body
+        readonly RenderSettings s;
+
+        MapGenerator generator;
+        GameObject sphere;
+        Material material;
+        Texture2D mainTex;
+        Texture2D bumpMap;
+        Texture2D image;
+
+        internal PlanetRenderer(RenderSettings settings)
         {
-            get { return MapGenerator.body; }
-            set { MapGenerator.body = value; }
+            s = settings;
+            title = Utility.DisplayName(s.body) + ": render of " + (string.IsNullOrEmpty(s.texture) ? "nothing" : s.texture) + " (" + s.size + " x " + s.size + ")";
         }
-        static string source = "";
-        static int size = 2048;
-        static double LONoffset = 0;
-        static double LAToffset = 0;
-        static double lightLAT = 0;
-        static double lightLON = 0;
-        static string exportFolder = "";
-        static bool oceanFloor = false;
-        static Color background = Color.clear;
-        static string name = "";
 
-        static bool unlit = false;
-        static Color? _Color = null;
-        static Color? _SpecColor = null;
-        static float? _Shininess = null;
-
-
-        internal static void LoadSettings(ConfigNode node)
+        internal override ConfigNode ToNode()
         {
-            settings = null;
+            return s.ToNode();
+        }
 
-            if (!node.HasValue("texture")) return;
+        internal override IEnumerator Run(JobRunner runner)
+        {
+            if (string.IsNullOrEmpty(s.texture)) throw new Exception("The render doesn't say which texture to use.");
+            if (s.body.scaledBody == null) throw new Exception(s.body.name + " can't be seen from space.");
+            if (s.size > SystemInfo.maxTextureSize) throw new Exception("This graphics card can't draw more than " + SystemInfo.maxTextureSize + " pixels.");
 
-            string bodyName = node.GetValue("body");
-            body = FlightGlobals.Bodies.FirstOrDefault(b => b.name == bodyName) ?? FlightGlobals.GetHomeBody();
+            string subfolder = "Render/" + (!string.IsNullOrEmpty(s.name) ? s.name + "/" : "");
+            TryParse.Path(s.exportFolder, s.body, out string path);
+            folder = path + subfolder;
 
-            source = node.GetValue("texture");
-
-            if (!int.TryParse(node.GetValue("size"), out size))
+            if (s.NeedsMap)
             {
-                size = 2048;
+                MapSettings settings = s.ToMapSettings();
+                if (settings.Tile > SystemInfo.maxTextureSize) throw new Exception("This graphics card can't use maps wider than " + SystemInfo.maxTextureSize + " pixels.");
+
+                generator = new MapGenerator(settings, subfolder, true);
+                IEnumerator steps = generator.Run(runner);
+
+                while (steps.MoveNext())
+                {
+                    progress = generator.progress * 0.95;
+                    yield return steps.Current;
+                }
+
+                mainTex = generator.GetTexture(s.texture == "heightMap" || s.texture == "satelliteHeight" ? "HeightMap/"
+                                             : s.texture == "slopeMap" || s.texture == "satelliteSlope" ? "SlopeMap/"
+                                             : s.texture == "colorMap" || s.texture == "satelliteMap" ? "ColorMap/"
+                                             : s.texture == "biomeMap" || s.texture == "satelliteBiome" ? "BiomeMap/"
+                                             : s.texture == "oceanMap" ? "OceanMap/" : "NormalMap/");
+
+                if (s.texture.StartsWith("satellite")) bumpMap = generator.GetTexture("NormalMap/");
+                if (mainTex == null) throw new Exception(s.body.name + " doesn't have a " + s.texture + ".");
             }
-
-            TryParse.Path(node.GetValue("exportFolder"), out exportFolder);
-
-            name = node.GetValue("name");
-
-            if (!bool.TryParse(node.GetValue("oceanFloor"), out oceanFloor))
-            {
-                oceanFloor = true;
-            }
-
-            if (!double.TryParse(node.GetValue("LAToffset"), out LAToffset))
-            {
-                LAToffset = 0;
-            }
-
-            if (!double.TryParse(node.GetValue("LONoffset"), out LONoffset))
-            {
-                LONoffset = 0;
-            }
-
-            if (!double.TryParse(node.GetValue("lightLAT"), out lightLAT))
-            {
-                lightLAT = 0;
-            }
-
-            if (!double.TryParse(node.GetValue("lightLON"), out lightLON))
-            {
-                lightLON = 0;
-            }
-
-            if (!TryParse.Color(node.GetValue("backgroundColor"), out background))
-            {
-                background = Color.clear;
-            }
-
-            bool.TryParse(node.GetValue("unlit"), out unlit);
-
-            TryParse.Color(node.GetValue("_Color"), out _Color);
-
-            TryParse.Color(node.GetValue("_SpecColor"), out _SpecColor);
-
-            if (float.TryParse(node.GetValue("_Shininess"), out float shininess))
-                _Shininess = shininess;
             else
-                _Shininess = null;
-
-            if (!body.ocean)
             {
-                oceanFloor = true;
+                // Kopernicus unloads the textures of planets that aren't on screen
+                foreach (object step in LoadScaledTextures()) yield return step;
             }
 
+            // Work on a copy of the material, so that the planet in the game keeps its looks
+            material = new Material(s.body.scaledBody.GetComponent<MeshRenderer>().sharedMaterial);
 
-            string[] sources = { "heightMap", "satelliteHeight", "normalMap", "slopeMap", "satelliteSlope", "colorMap", "satelliteMap", "oceanMap", "biomeMap", "satelliteBiome" };
-
-            for (int i = 0; i < sources.Length; i++)
+            if (material.shader.name.StartsWith("Terrain/"))
             {
-                if (source == sources[i])
-                {
-                    // Clean node
-                    node.RemoveValues("heightMap");
-                    node.RemoveValues("satelliteHeight");
-                    node.RemoveValues("normalMap");
-                    node.RemoveValues("slopeMap");
-                    node.RemoveValues("satelliteSlope");
-                    node.RemoveValues("colorMap");
-                    node.RemoveValues("satelliteMap");
-                    node.RemoveValues("oceanMap");
-                    node.RemoveValues("biomeMap");
-                    node.RemoveValues("satelliteBiome");
-                    node.RemoveValues("leaflet");
-                    node.RemoveValues("flipV");
-                    node.RemoveValues("flipH");
-                    node.RemoveValues("LAToffset");
-                    node.RemoveValues("LONoffset");
-                    node.RemoveValues("printTile");
-                    node.RemoveValues("printFrom");
-                    node.RemoveValues("printTo");
+                Shader simple = Shader.Find("Terrain/Scaled Planet (Simple)");
+                if (simple != null) material.shader = simple;
+            }
 
-                    if (double.TryParse(node.GetValue("width"), out double width))
-                    {
-                        node.RemoveValues("tile");
-                        node.AddValue("tile", width);
-                    }
-                    else
-                    {
-                        node.RemoveValues("width");
-                        node.RemoveValues("tile");
-                        node.AddValue("width", size);
-                        node.AddValue("tile", size);
-                    }
+            if (s.color != null) material.SetColor("_Color", s.color.Value);
+            if (s.specColor != null) material.SetColor("_SpecColor", s.specColor.Value);
+            if (s.shininess != null) material.SetFloat("_Shininess", s.shininess.Value);
 
-                    // Failsafe
-                    node.AddValue("colorMap", "false");
+            SetTextures();
 
-                    // Checks
-                    if (body.pqsController == null)
-                    {
-                        return;
-                    }
-                    if (source == "oceanMap" && !body.ocean)
-                    {
-                        return;
-                    }
-                    if (source == "satelliteBiome" && body.BiomeMap == null)
-                    {
-                        return;
-                    }
+            if (s.unlit && material.HasProperty("_ResourceMap"))
+            {
+                material.SetTexture("_ResourceMap", material.GetTexture("_MainTex"));
+                material.SetTexture("_MainTex", Utility.black);
+            }
 
-                    if (source == "colorMap")
-                        node.RemoveValues("colorMap");
-                    else
-                        node.AddValue(source, "true");
+            sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            Object.DestroyImmediate(sphere.GetComponent<Collider>());
+            sphere.GetComponent<MeshFilter>().sharedMesh = s.body.scaledBody.GetComponent<MeshFilter>().sharedMesh;
+            sphere.GetComponent<MeshRenderer>().sharedMaterial = material;
 
-                    node.AddValue("LONoffset", "-90");
-                    node.AddValue("flipH", "true");
+            PreviewGenerator.BackgroundColor = s.background;
+            PreviewGenerator.LAToffset = s.LAToffset;
+            PreviewGenerator.LONoffset = s.LONoffset;
 
-                    settings = node;
-                    break;
-                }
+            image = PreviewGenerator.GenerateModelPreview(sphere.transform, s.size, s.size, s.lightLAT, s.lightLON);
+            if (image == null) throw new Exception("Couldn't draw " + s.body.name + ".");
+
+            Directory.CreateDirectory(folder);
+            File.WriteAllBytes(Utility.FreePath(folder + "Image.png"), image.EncodeToPNG());
+            progress = 1;
+        }
+
+        void SetTextures()
+        {
+            if (s.NeedsMap)
+            {
+                material.SetTexture("_MainTex", mainTex);
+                material.SetTexture("_BumpMap", bumpMap != null ? bumpMap : Utility.flat);
+            }
+            else if (s.texture.StartsWith("FILEPATH/"))
+            {
+                string file = s.texture.Substring(9);
+                Texture texture = Resources.FindObjectsOfTypeAll<Texture>().FirstOrDefault(t => t.name == file);
+                if (texture == null) throw new Exception("There is no texture called '" + file + "'.");
+                material.SetTexture("_MainTex", texture);
+            }
+            else if (s.texture == "INTERNAL/colorMap")
+            {
+                material.SetTexture("_BumpMap", Utility.flat);
+            }
+            else if (s.texture == "INTERNAL/biomeMap" || s.texture == "INTERNAL/satelliteBiome")
+            {
+                if (s.body.BiomeMap == null) throw new Exception(s.body.name + " doesn't have any biomes.");
+                if (s.texture == "INTERNAL/biomeMap") material.SetTexture("_BumpMap", Utility.flat);
+                mainTex = s.body.BiomeMap.CompileToTexture();
+                material.SetTexture("_MainTex", mainTex);
+            }
+            else if (s.texture != "INTERNAL/satelliteMap")
+            {
+                throw new Exception("'" + s.texture + "' isn't a texture that can be rendered.");
             }
         }
 
-        internal static void RenderPlanet()
+        IEnumerable LoadScaledTextures()
         {
-            PreviewGenerator.BackgroundColor = background;
-            PreviewGenerator.LAToffset = LAToffset;
-            PreviewGenerator.LONoffset = LONoffset;
+            // Not a reference to Kopernicus, because the mod has to work without it
+            Component onDemand = s.body.scaledBody.GetComponents<MonoBehaviour>().FirstOrDefault(c => c != null && c.GetType().Name == "ScaledSpaceOnDemand");
+            if (onDemand == null) yield break;
 
-            GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            sphere.GetComponentInChildren<MeshFilter>().sharedMesh =
-                body.scaledBody.GetComponent<MeshFilter>().sharedMesh;
+            const BindingFlags any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            MethodInfo load = onDemand.GetType().GetMethod("LoadTextures", any, null, Type.EmptyTypes, null);
+            FieldInfo isLoaded = onDemand.GetType().GetField("isLoaded", any);
 
-            // Renderer
-            MeshRenderer renderer = sphere.GetComponentInChildren<MeshRenderer>();
-
-            // Material
-            renderer.sharedMaterial = body.scaledBody.GetComponent<MeshRenderer>().sharedMaterial;
-
-            // Shader
-            if (renderer.sharedMaterial.shader.name.StartsWith("Terrain/"))
-                renderer.sharedMaterial.shader = Shader.Find("Terrain/Scaled Planet (Simple)");
-
-            // Setup Material
-            if (_Color != null)
-                renderer.sharedMaterial.SetColor("_Color", (Color)_Color);
-            if (_SpecColor != null)
-                renderer.sharedMaterial.SetColor("_SpecColor", (Color)_SpecColor);
-            if (_Shininess != null)
-                renderer.sharedMaterial.SetFloat("_Shininess", (float)_Shininess);
-
-            // Get Texture
-            if (GetTextures(ref renderer))
+            if (load == null)
             {
-                // Lighting
-                if (unlit && renderer.sharedMaterial.HasProperty("_ResourceMap"))
-                {
-                    renderer.sharedMaterial.SetTexture("_ResourceMap", renderer.sharedMaterial.GetTexture("_MainTex"));
-                    renderer.sharedMaterial.SetTexture("_MainTex", Utility.black);
-                }
-
-                // Generate
-                Texture2D finalImage = PreviewGenerator.GenerateModelPreview(sphere.transform, size, size, lightLAT, lightLON);
-
-                // Export
-                ExportImage(ref finalImage, "Render/", (!string.IsNullOrEmpty(name) ? name + "/" : "") + "Image.png");
-                Object.DestroyImmediate(finalImage);
+                Debug.LOG("PlanetRenderer", "WARNING - Kopernicus may not have loaded the textures of " + s.body.name + ".");
+                yield break;
             }
 
-            // CleanUp
-            Object.DestroyImmediate(sphere);
-        }
+            if (isLoaded != null && isLoaded.FieldType == typeof(bool) && (bool)isLoaded.GetValue(onDemand)) yield break;
 
-        static bool GetTextures(ref MeshRenderer renderer)
-        {
-            if (source.StartsWith("FILEPATH/"))
+            load.Invoke(onDemand, null);
+
+            // Newer versions load them in the background
+            for (int i = 0; i < 300; i++)
             {
-                Texture texture = Resources.FindObjectsOfTypeAll<Texture>().FirstOrDefault(t => t.name == source.Substring(9));
-                if (texture == null) return false;
-
-                renderer.sharedMaterial.SetTexture("_MainTex", texture);
-                return true;
-            }
-            else if (source.StartsWith("INTERNAL/"))
-            {
-                if (source == "INTERNAL/satelliteMap")
-                {
-                    return true;
-                }
-
-                if (source == "INTERNAL/colorMap")
-                {
-                    renderer.sharedMaterial.SetTexture("_BumpMap", null);
-                    return true;
-                }
-
-                if (body.BiomeMap != null)
-                {
-                    if (source == "INTERNAL/biomeMap" || source == "INTERNAL/satelliteBiome")
-                    {
-                        if (source == "INTERNAL/biomeMap")
-                            renderer.sharedMaterial.SetTexture("_BumpMap", null);
-
-                        renderer.sharedMaterial.SetTexture("_MainTex", body.BiomeMap.CompileToTexture());
-
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-            else if (settings != null)
-            {
-                MapGenerator.LoadSettings(settings);
-                MapGenerator.GeneratePQSMaps("Render/" + (!string.IsNullOrEmpty(name) ? name + "/" : ""), true);
-
-                // MainTex
-                switch (source)
-                {
-                    case "heightMap":
-                    case "satelliteHeight": renderer.sharedMaterial.SetTexture("_MainTex", MapGenerator.heightMap); break;
-                    case "normalMap": renderer.sharedMaterial.SetTexture("_MainTex", MapGenerator.normalMap); break;
-                    case "slopeMap":
-                    case "satelliteSlope": renderer.sharedMaterial.SetTexture("_MainTex", MapGenerator.slopeMap); break;
-                    case "colorMap":
-                    case "satelliteMap": renderer.sharedMaterial.SetTexture("_MainTex", MapGenerator.colorMap); break;
-                    case "oceanMap": renderer.sharedMaterial.SetTexture("_MainTex", MapGenerator.oceanMap); break;
-                    case "biomeMap":
-                    case "satelliteBiome": renderer.sharedMaterial.SetTexture("_MainTex", MapGenerator.biomeMap); break;
-                    default: return false;
-                }
-
-                // BumpMap
-                switch (source)
-                {
-                    case "heightMap":
-                    case "normalMap":
-                    case "slopeMap":
-                    case "colorMap":
-                    case "oceanMap":
-                    case "biomeMap": renderer.sharedMaterial.SetTexture("_BumpMap", null); break;
-                    case "satelliteHeight":
-                    case "satelliteSlope":
-                    case "satelliteMap":
-                    case "satelliteBiome": renderer.sharedMaterial.SetTexture("_BumpMap", MapGenerator.normalMap); break;
-                }
-
-                return true;
-            }
-
-            return false;
-        }
-
-        static double GetMaxAltitude()
-        {
-            double maxAltitude = body.pqsController.radiusMax;
-            foreach (PQSMod_VertexHeightOblate pqs in body.GetComponentsInChildren<PQSMod_VertexHeightOblate>())
-            {
-                maxAltitude += pqs.height;
-            }
-            return maxAltitude;
-        }
-
-        static void Clear(Texture2D texture)
-        {
-            for (int x = 0; x < texture.width; x++)
-            {
-                for (int y = 0; y < texture.height; y++)
-                {
-                    texture.SetPixel(x, y, background);
-                }
+                yield return null;
+                if (i > 2 && s.body.scaledBody.GetComponent<MeshRenderer>().sharedMaterial.GetTexture("_MainTex") != null) yield break;
             }
         }
 
-        static void ExportImage(ref Texture2D texture, string folder, string fileName)
+        internal override void CleanUp()
         {
-            Directory.CreateDirectory(exportFolder + folder);
-            File.WriteAllBytes(exportFolder + folder + fileName, texture.EncodeToPNG());
+            generator?.CleanUp();
+
+            if (sphere != null) Object.DestroyImmediate(sphere);
+            if (material != null) Object.DestroyImmediate(material);
+            if (mainTex != null) Object.DestroyImmediate(mainTex);
+            if (bumpMap != null) Object.DestroyImmediate(bumpMap);
+            if (image != null) Object.DestroyImmediate(image);
         }
     }
 }

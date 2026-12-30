@@ -1,726 +1,658 @@
 ﻿using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using UnityEngine;
-using System.Collections.Generic;
-using System.Reflection;
 
 
 namespace SigmaCartographerPlugin
 {
-    internal static class MapGenerator
+    /// <summary> Exports the maps of a body. </summary>
+    internal class MapGenerator : Job
     {
-        // Settings
+        // Checking the clock takes time too
+        const int samplesPerCheck = 16;
 
-        internal static bool exportAny
+        // Samples per second of earlier exports, to guess how long the next one takes
+        static readonly Dictionary<string, double> speed = new Dictionary<string, double>();
+
+        readonly MapSettings original;
+        readonly MapSettings s;
+        readonly string subfolder;
+        readonly bool keepTextures;
+        readonly bool ready;
+
+        TerrainSampler sampler;
+        MapWriter writer;
+        MapThreads threads;
+        readonly Dictionary<MapSO, MapSnapshot> snapshots = new Dictionary<MapSO, MapSnapshot>();
+
+        /// <param name="subfolder"> Goes between the export folder and the folders of the maps. </param>
+        /// <param name="keepTextures"> Makes the maps available to GetTexture(), until CleanUp() is called. </param>
+        internal MapGenerator(MapSettings settings, string subfolder = "", bool keepTextures = false) : this(settings, settings, subfolder, keepTextures)
         {
-            get { return exportHeightMap || exportNormalMap || exportSlopeMap || exportColorMap || exportOceanMap || satelliteAny; }
-            set { exportHeightMap = exportNormalMap = exportSlopeMap = exportColorMap = exportOceanMap = satelliteAny = value; }
         }
 
-        static bool satelliteAny
+        /// <param name="original"> What to save, if it isn't the same as what to export. </param>
+        internal MapGenerator(MapSettings settings, MapSettings original, string subfolder = "", bool keepTextures = false)
         {
-            get { return exportSatelliteHeight || exportSatelliteSlope || exportSatelliteMap || exportSatelliteBiome; }
-            set { exportSatelliteHeight = exportSatelliteSlope = exportSatelliteMap = exportSatelliteBiome = value; }
+            this.original = original;
+            this.subfolder = subfolder;
+            this.keepTextures = keepTextures;
+
+            s = settings.Clone();
+            s.RemoveUnavailable();
+            s.oceanColor = s.OceanColor;
+            ready = s.Any;
+
+            title = Utility.DisplayName(s.body) + ": " + (ready ? s.MapNames() : "nothing to export") + " (" + s.Size() + ")";
         }
 
-        static bool exportHeightMap = false;
-        static bool exportNormalMap = false;
-        static bool exportSlopeMap = false;
-        static bool exportColorMap = true;
-        static bool exportOceanMap = false;
-        internal static bool exportBiomeMap = false;
-
-        static bool exportSatelliteHeight = false;
-        static bool exportSatelliteSlope = false;
-        static bool exportSatelliteMap = false;
-        static bool exportSatelliteBiome = false;
-
-        internal static CelestialBody body;
-        static int width = 2048;
-        static int tile = 1024;
-        static string exportFolder = "";
-        static bool leaflet = false;
-        static bool flipV = false;
-        static bool flipH = false;
-
-        static bool alpha = false;
-        static bool oceanFloor = true;
-        static Color oceanColor = new Color(0.1f, 0.1f, 0.2f, 1f);
-        static double LAToffset = 0;
-        static double LONoffset = 0;
-        static List<KeyValuePair<double, Color>> altitudeColor = null;
-        static float normalStrength = 1;
-        static Color slopeMin = new Color(0.2f, 0.3f, 0.4f);
-        static Color slopeMax = new Color(0.9f, 0.6f, 0.5f);
-        static List<int> printTile = new List<int>();
-        static int? printFrom = null;
-        static int? printTo = null;
-
-        // Textures
-        internal static Texture2D heightMap;
-        internal static Texture2D normalMap;
-        internal static Texture2D slopeMap;
-        internal static Texture2D colorMap;
-        internal static Texture2D oceanMap;
-        internal static Texture2D biomeMap;
-        internal static Texture2D satelliteMap;
-
-
-        static int current = 0;
-
-        internal static void LoadSettings(ConfigNode node)
+        internal static Job Create(MapSettings settings)
         {
-            bool.TryParse(node.GetValue("heightMap"), out exportHeightMap);
-            bool.TryParse(node.GetValue("satelliteHeight"), out exportSatelliteHeight);
+            List<MapSettings> parts = Split(settings);
 
-            bool.TryParse(node.GetValue("normalMap"), out exportNormalMap);
-
-            bool.TryParse(node.GetValue("slopeMap"), out exportSlopeMap);
-            bool.TryParse(node.GetValue("satelliteSlope"), out exportSatelliteSlope);
-
-            if (!bool.TryParse(node.GetValue("colorMap"), out exportColorMap))
-            {
-                exportColorMap = true;
-            }
-            bool.TryParse(node.GetValue("satelliteMap"), out exportSatelliteMap);
-
-            bool.TryParse(node.GetValue("oceanMap"), out exportOceanMap);
-
-            bool.TryParse(node.GetValue("biomeMap"), out exportBiomeMap);
-            bool.TryParse(node.GetValue("satelliteBiome"), out exportSatelliteBiome);
-
-
-            if (!exportAny && !exportBiomeMap) return;
-
-            string bodyName = node.GetValue("body");
-            body = FlightGlobals.Bodies.FirstOrDefault(b => b.name == bodyName) ?? FlightGlobals.GetHomeBody();
-
-            if (!int.TryParse(node.GetValue("width"), out width))
-            {
-                width = 2048;
-            }
-
-            if (!int.TryParse(node.GetValue("tile"), out tile))
-            {
-                tile = 1024;
-            }
-
-            TryParse.Path(node.GetValue("exportFolder"), out exportFolder);
-
-            bool.TryParse(node.GetValue("leaflet"), out leaflet);
-
-            bool.TryParse(node.GetValue("flipV"), out flipV);
-
-            bool.TryParse(node.GetValue("flipH"), out flipH);
-
-            bool.TryParse(node.GetValue("alpha"), out alpha);
-
-            if (!bool.TryParse(node.GetValue("oceanFloor"), out oceanFloor))
-            {
-                oceanFloor = true;
-            }
-
-            if (!TryParse.Color(node.GetValue("oceanColor"), out oceanColor))
-            {
-                oceanColor = body?.pqsController?.mapOceanColor ?? new Color(0.1f, 0.1f, 0.2f, 1f);
-            }
-
-            if (!double.TryParse(node.GetValue("LAToffset"), out LAToffset))
-            {
-                LAToffset = 0;
-            }
-
-            if (!double.TryParse(node.GetValue("LONoffset"), out LONoffset))
-            {
-                LONoffset = 0;
-            }
-
-            if (node.HasNode("AltitudeColor"))
-            {
-                altitudeColor = Utility.Parse(node.GetNode("AltitudeColor"), altitudeColor);
-            }
-
-            if (altitudeColor == null)
-            {
-                altitudeColor = new List<KeyValuePair<double, Color>>
-                {
-                    new KeyValuePair<double, Color>(0, Color.black),
-                    new KeyValuePair<double, Color>(1, Color.white)
-                };
-            }
-
-            if (!float.TryParse(node.GetValue("normalStrength"), out normalStrength))
-            {
-                normalStrength = 1;
-            }
-
-            if (!TryParse.Color(node.GetValue("slopeMin"), out slopeMin))
-            {
-                slopeMin = new Color(0.2f, 0.3f, 0.4f);
-            }
-
-            if (!TryParse.Color(node.GetValue("slopeMax"), out slopeMax))
-            {
-                slopeMax = new Color(0.9f, 0.6f, 0.5f);
-            }
-
-            printTile = new List<int>();
-
-            foreach (string s in node.GetValues("printTile"))
-            {
-                int i = 0;
-                if (int.TryParse(s, out i))
-                {
-                    printTile.Add(i);
-                }
-            }
-
-            int temp = 0;
-
-            if (int.TryParse(node.GetValue("printFrom"), out temp))
-            {
-                printFrom = temp;
-            }
-            else
-            {
-                printFrom = null;
-            }
-
-            if (int.TryParse(node.GetValue("printTo"), out temp))
-            {
-                printTo = temp;
-            }
-            else
-            {
-                printTo = null;
-            }
-
-            if (!body.ocean)
-            {
-                oceanFloor = true;
-                exportOceanMap = false;
-            }
-
-            if (body.pqsController == null)
-            {
-                exportAny = false;
-            }
-
-            if (body.BiomeMap == null)
-            {
-                exportBiomeMap = false;
-            }
+            if (parts.Count == 0) return new MapGenerator(settings);
+            if (parts.Count == 1) return new MapGenerator(parts[0], settings);
+            return new MapGeneratorPair(settings, parts);
         }
 
-        internal static void GeneratePQSMaps(string subfolder = "", bool split = false)
+        /// <summary> Not all maps can always be made at the same time. Returns nothing if the body doesn't have any of them. </summary>
+        static List<MapSettings> Split(MapSettings settings)
         {
-            // If no exports are required, end here
-            if (!exportAny && !exportBiomeMap) return;
+            List<MapSettings> parts = new List<MapSettings>();
+            MapSettings rest = settings.Clone();
+            rest.RemoveUnavailable();
 
-            // If normal maps should be kept separated
-            if (split & satelliteAny)
+            MapSettings relief = rest.FitsRelief ? null : rest.ForRelief();
+            MapSettings vertexHeight = !rest.AnyVertexHeightMap || rest.FitsVertexHeightMap ? null : rest.ForVertexHeightMap();
+
+            if (relief != null) rest.satelliteHeight = rest.satelliteSlope = rest.satelliteMap = rest.satelliteBiome = false;
+            if (vertexHeight != null) rest.vertexHeightMap16 = rest.vertexHeightMap24 = false;
+
+            if (rest.Any) parts.Add(rest);
+            if (relief != null) parts.Add(relief);
+            if (vertexHeight != null) parts.Add(vertexHeight);
+            return parts;
+        }
+
+        internal override ConfigNode ToNode()
+        {
+            return original.ToNode();
+        }
+
+        internal Texture2D GetTexture(string map)
+        {
+            return writer?.GetTexture(map);
+        }
+
+        /// <summary> Returns null until something similar has been exported. </summary>
+        internal static TimeSpan? Guess(MapSettings settings)
+        {
+            List<MapSettings> parts = Split(settings);
+            if (parts.Count == 0) return null;
+
+            double seconds = 0;
+
+            foreach (MapSettings part in parts)
             {
-                exportNormalMap = true;
-
-                if (exportSatelliteHeight)
-                    exportHeightMap = true;
-                if (exportSatelliteSlope)
-                    exportSlopeMap = true;
-                if (exportSatelliteMap)
-                    exportColorMap = true;
-                if (exportSatelliteBiome)
-                    exportBiomeMap = true;
-
-                satelliteAny = false;
+                if (!speed.TryGetValue(SpeedKey(part), out double samples)) return null;
+                seconds += (double)part.Width * part.Width / 2 / samples;
             }
 
-            // Textures
-            try
-            {
-                heightMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.ARGB32, true);
-                normalMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.ARGB32, true);
-                slopeMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.RGB24, true);
-                colorMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.ARGB32, true);
-                oceanMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.ARGB32, true);
-                biomeMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.RGB24, true);
-                satelliteMap = new Texture2D(tile, Math.Min(tile, width / 2), TextureFormat.RGB24, true);
-            }
-            catch
-            {
-                Debug.LOG("MapGenerator", "ERROR - Failed to create new textures.");
-                return;
-            }
+            return TimeSpan.FromSeconds(seconds);
+        }
 
-            // Create arrays
-            double[] terrainHeightValues;
-            Color[] heightMapValues;
-            Color[] colorMapValues;
-            Color[] oceanMapValues;
-            Color[] biomeMapValues;
-            // Define arrays
-            try
+        static string SpeedKey(MapSettings s)
+        {
+            return s.body.name + (s.AnyTerrain ? "/terrain" : "") + (s.colorMap || s.satelliteMap ? "/color" : "") + (s.biomeMap || s.satelliteBiome ? "/biome" : "");
+        }
+
+        internal override IEnumerator Run(JobRunner runner)
+        {
+            if (!ready)
             {
-                terrainHeightValues = new double[(tile + 2) * (tile + 2)];
-                heightMapValues = new Color[tile * tile];
-                colorMapValues = new Color[tile * tile];
-                oceanMapValues = new Color[tile * tile];
-                biomeMapValues = new Color[tile * tile];
-            }
-            catch
-            {
-                Debug.LOG("MapGenerator", "ERROR - Failed to create new arrays.");
-                return;
+                Debug.LOG("MapGenerator", "WARNING - " + s.body.name + " doesn't have any of the requested maps.");
+                progress = 1;
+                yield break;
             }
 
-            // Edges
-            int? firstY = null;
-            int? lastY = null;
+            int width = s.Width;
+            int tile = s.Tile;
+            int tileHeight = s.TileHeight;
 
+            if (width % tile != 0 || (width / 2) % tileHeight != 0)
+                Debug.LOG("MapGenerator", "WARNING - Tiles of " + tile + " don't fit evenly into a map of " + width + " x " + width / 2 + ".");
 
-            // reset current
-            current = 0;
+            TryParse.Path(s.exportFolder, s.body, out string path);
+            path += subfolder;
+            folder = path;
 
-            // Get PQS
-            PQS pqs = null;
+            // Leaflet needs its zoom levels side by side
+            string levelFolder = s.level != null ? s.level + "/" : "";
 
-            if (exportAny)
-            {
-                pqs = body.pqsController;
-                pqs.isBuildingMaps = true;
-                pqs.isFakeBuild = true;
-            }
+            bool anyTerrain = s.AnyTerrain;
+            PQS pqs = s.body.pqsController;
+            if (anyTerrain) sampler = new TerrainSampler(pqs);
+            writer = new MapWriter(s, sampler?.radius ?? s.body.Radius, sampler?.radiusDelta ?? 0, keepTextures, false);
 
-            // Get the mods
-            Action<PQS.VertexBuildData, Boolean> modOnVertexBuildHeight = (Action<PQS.VertexBuildData, Boolean>)Delegate.CreateDelegate(
-                typeof(Action<PQS.VertexBuildData, Boolean>),
-                pqs,
-                typeof(PQS).GetMethod("Mod_OnVertexBuildHeight", BindingFlags.Instance | BindingFlags.NonPublic));
-            Action<PQS.VertexBuildData> modOnVertexBuild = (Action<PQS.VertexBuildData>)Delegate.CreateDelegate(
-                typeof(Action<PQS.VertexBuildData>),
-                pqs,
-                typeof(PQS).GetMethod("Mod_OnVertexBuild", BindingFlags.Instance | BindingFlags.NonPublic));
+            // List the tiles from the north west to the south east
+            List<int[]> tiles = new List<int[]>();
+            int current = 0;
 
-
-            int count = width / 2 - tile;
-
-            for (int j = count < 0 ? 0 : count; j >= 0; j -= tile)
+            for (int j = Math.Max(0, width / 2 - tile); j >= 0; j -= tile)
             {
                 for (int i = 0; i < width; i += tile)
                 {
-                    if (Print(current))
-                    {
-                        // Loop through the pixels
-                        for (int y = -1; y < tile + 1; y++)
-                        {
-                            if (y > width / 2 + 1) break;
-
-                            for (int x = -1; x < tile + 1; x++)
-                            {
-                                // Longitude
-                                double lon = ((i + x) * 360d / width + LONoffset) % 360d - 180d;
-                                lon = ((lon % 360) + 360) % 360;
-                                // Latitude
-                                double lat = ((j + y) * 360d / width - LAToffset) % 180d - 90d;
-                                if (lat < -90) lat += 180;
-
-                                // Generate
-                                try
-                                {
-                                    if (exportAny)
-                                    {
-                                        // Create a VertexBuildData
-                                        PQS.VertexBuildData data = new PQS.VertexBuildData
-                                        {
-                                            directionFromCenter = body.GetRelSurfaceNVector(lat, lon).normalized,
-                                            vertHeight = pqs.radius
-                                        };
-
-                                        // Build from the Mods
-                                        modOnVertexBuildHeight(data, true);
-
-                                        if (exportHeightMap || exportNormalMap || exportSlopeMap || satelliteAny)
-                                        {
-                                            // Adjust the height
-                                            double height = (data.vertHeight - pqs.radiusMin) / pqs.radiusDelta;
-
-                                            if (!oceanFloor & data.vertHeight < pqs.radius)
-                                                height = (pqs.radius - pqs.radiusMin) / pqs.radiusDelta;
-
-                                            if (height < 0)
-                                                height = 0;
-                                            else if (height > 1)
-                                                height = 1;
-
-                                            // Set the Pixels
-                                            if ((exportHeightMap || exportSatelliteHeight) && x > -1 && y > -1 && x < tile && y < tile)
-                                            {
-                                                Color color = Color.black;
-
-                                                for (int k = 0; k < altitudeColor?.Count; k++)
-                                                {
-                                                    KeyValuePair<double, Color> element1 = altitudeColor.ElementAt(k);
-
-                                                    if (k == altitudeColor?.Count - 1)
-                                                    {
-                                                        color = element1.Value;
-                                                    }
-                                                    else
-                                                    {
-                                                        KeyValuePair<double, Color> element2 = altitudeColor.ElementAt(k + 1);
-
-                                                        if (element2.Key > height)
-                                                        {
-                                                            color = Color.Lerp(element1.Value, element2.Value, (float)((height - element1.Key) / (element2.Key - element1.Key)));
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-
-                                                heightMapValues[(y * tile) + x] = color;
-                                            }
-
-                                            if (exportNormalMap || exportSlopeMap || satelliteAny)
-                                            {
-                                                // Find First and last Latitude pixels
-                                                double latN = ((j + y - 1) * 360d / width - LAToffset) % 180d - 90d;
-                                                if (latN < -90) latN += 180;
-
-                                                double latP = ((j + y + 1) * 360d / width - LAToffset) % 180d - 90d;
-                                                if (latP < -90) latP += 180;
-
-                                                if (latN - lat > 90)
-                                                    firstY = y;
-
-                                                if (lat - latP > 90)
-                                                    lastY = y;
-
-                                                terrainHeightValues[((y + 1) * (tile + 2)) + (x + 1)] = height * pqs.radiusDelta;
-                                            }
-                                        }
-
-                                        if ((exportColorMap || exportSatelliteMap) && x > -1 && y > -1 && x < tile && y < tile)
-                                        {
-                                            try
-                                            {
-                                                modOnVertexBuild(data);
-
-                                                // Adjust the Color
-                                                Color color = data.vertColor.A(1);
-
-                                                if (!oceanFloor)
-                                                {
-                                                    if (data.vertHeight > pqs.radius)
-                                                        color.a = alpha ? 0 : 1;
-                                                    else
-                                                        color = oceanColor;
-                                                }
-
-                                                // Set the Pixels
-                                                colorMapValues[(y * tile) + x] = color;
-                                            }
-                                            catch (Exception e)
-                                            {
-                                                Debug.LOG("MapGenerator", "ERROR - Failed to generate colors for colorMap/satelliteMap. \ncolorMapValues.length = " + colorMapValues.Length + "\n(y * tile) + x = " + x + ", y = " + y + ", tile = " + tile + "\n(y * tile) + x = " + ((y * tile) + x) + "\n\n" + e);
-                                                return;
-                                            }
-                                        }
-
-                                        if (body.ocean && exportOceanMap && x > -1 && y > -1 && x < tile && y < tile)
-                                        {
-                                            // Adjust the Color
-                                            Color color = data.vertHeight < pqs.radius ? oceanColor : new Color(0, 0, 0, 0);
-
-                                            // Set the Pixels
-                                            oceanMapValues[(y * tile) + x] = color;
-                                        }
-                                    }
-
-                                    if ((exportBiomeMap || exportSatelliteBiome) && x > -1 && y > -1 && x < tile && y < tile)
-                                    {
-                                        CBAttributeMapSO.MapAttribute biome = body.BiomeMap.GetAtt(lat * Math.PI / 180d, lon * Math.PI / 180d);
-                                        Color color = biome.mapColor;
-                                        biomeMapValues[(y * tile) + x] = color;
-                                    }
-                                }
-                                catch (Exception e)
-                                {
-                                    Debug.LOG("MapGenerator", "ERROR - Failed to generate colors for tile " + current + ".\n\n" + e + "\n\n" + e.StackTrace + "\n\n" + e.Source + "\n\n" + e.TargetSite);
-                                    return;
-                                }
-                            }
-                        }
-
-                        // Apply the maps
-                        try
-                        {
-                            if (exportHeightMap || exportSatelliteHeight)
-                            {
-                                heightMap.SetPixels(heightMapValues);
-                                heightMap.Apply();
-                            }
-                            if (exportNormalMap || exportSlopeMap || satelliteAny)
-                            {
-                                CalculateSlope(terrainHeightValues, pqs, firstY, lastY, ref normalMap, ref slopeMap);
-                                normalMap.Apply();
-                                slopeMap.Apply();
-                            }
-                            if (exportColorMap || exportSatelliteMap)
-                            {
-                                colorMap.SetPixels(colorMapValues);
-                                colorMap.Apply();
-                            }
-                            if (exportOceanMap)
-                            {
-                                oceanMap.SetPixels(oceanMapValues);
-                                oceanMap.Apply();
-                            }
-                            if (exportBiomeMap || exportSatelliteBiome)
-                            {
-                                biomeMap.SetPixels(biomeMapValues);
-                                biomeMap.Apply();
-                            }
-                        }
-                        catch
-                        {
-                            Debug.LOG("MapGenerator", "ERROR - Failed to apply colors for tile " + current + ".");
-                            return;
-                        }
-
-                        // Serialize them to disk
-                        int position = Flip(current);
-                        string folder = leaflet ? (position % (width / tile) + "/") : "";
-                        string fileName = leaflet ? (position / (width / tile)) + ".png" : "Tile" + position.ToString("D4") + ".png";
-
-                        // Export
-                        try
-                        {
-                            if (exportHeightMap)
-                            {
-                                if (flipH) Utility.FlipH(ref heightMap);
-                                if (flipV) Utility.FlipV(ref heightMap);
-
-                                ExportPQSMap(ref heightMap, subfolder + "HeightMap/", folder + fileName);
-
-                                File.WriteAllLines
-                                (
-                                    exportFolder + subfolder + "HeightMap/Info.txt",
-                                    new string[]
-                                    {
-                                        "HeightMap info",
-                                        "",
-                                        "Body = " + body.transform.name,
-                                        "deformity = " + pqs.radiusDelta,
-                                        "offset = " + (pqs.radiusMin - pqs.radius)
-                                    }
-                                );
-                            }
-
-                            if (exportNormalMap)
-                            {
-                                if (flipH) Utility.FlipH(ref normalMap);
-                                if (flipV) Utility.FlipV(ref normalMap);
-
-                                ExportPQSMap(ref normalMap, subfolder + "NormalMap/", folder + fileName);
-                            }
-
-                            if (exportSlopeMap)
-                            {
-                                if (flipH) Utility.FlipH(ref slopeMap);
-                                if (flipV) Utility.FlipV(ref slopeMap);
-
-                                ExportPQSMap(ref slopeMap, subfolder + "SlopeMap/", folder + fileName);
-                            }
-
-                            if (exportColorMap)
-                            {
-                                if (flipH) Utility.FlipH(ref colorMap);
-                                if (flipV) Utility.FlipV(ref colorMap);
-
-                                ExportPQSMap(ref colorMap, subfolder + "ColorMap/", folder + fileName);
-                            }
-
-                            if (exportOceanMap)
-                            {
-                                if (flipH) Utility.FlipH(ref oceanMap);
-                                if (flipV) Utility.FlipV(ref oceanMap);
-
-                                ExportPQSMap(ref oceanMap, subfolder + "OceanMap/", folder + fileName);
-                            }
-
-                            if (exportBiomeMap)
-                            {
-                                if (flipH) Utility.FlipH(ref biomeMap);
-                                if (flipV) Utility.FlipV(ref biomeMap);
-
-                                ExportPQSMap(ref biomeMap, subfolder + "BiomeMap/", folder + fileName);
-
-                                List<string> attributes = new string[] { "BiomeMap info", "", "Body = " + body.transform.name }.ToList();
-                                foreach (var biome in body.BiomeMap.Attributes)
-                                {
-                                    attributes.Add("Biome =\t" + biome.name + "\t" + biome.mapColor);
-                                }
-                                File.WriteAllLines(exportFolder + subfolder + "BiomeMap/Info.txt", attributes.ToArray());
-                            }
-
-                            if (satelliteAny)
-                            {
-                                if (exportSatelliteHeight)
-                                {
-                                    CreateSatelliteMap(ref heightMap, ref normalMap, ref satelliteMap);
-                                    ExportPQSMap(ref satelliteMap, subfolder + "SatelliteHeight/", fileName);
-                                }
-
-                                if (exportSatelliteSlope)
-                                {
-                                    CreateSatelliteMap(ref slopeMap, ref normalMap, ref satelliteMap);
-                                    ExportPQSMap(ref satelliteMap, subfolder + "SatelliteSlope/", fileName);
-                                }
-
-                                if (exportSatelliteMap)
-                                {
-                                    CreateSatelliteMap(ref colorMap, ref normalMap, ref satelliteMap);
-                                    ExportPQSMap(ref satelliteMap, subfolder + "SatelliteMap/", fileName);
-                                }
-
-                                if (exportSatelliteBiome)
-                                {
-                                    CreateSatelliteMap(ref biomeMap, ref normalMap, ref satelliteMap);
-                                    ExportPQSMap(ref satelliteMap, subfolder + "SatelliteBiome/", fileName);
-                                }
-                            }
-                        }
-                        catch
-                        {
-                            Debug.LOG("MapGenerator", "ERROR - Failed to export tile " + current + ".");
-                            return;
-                        }
-                    }
+                    // Tiles go by the number that ends up in their name
+                    if (s.Print(Flip(current))) tiles.Add(new[] { i, j, current });
                     current++;
                 }
             }
 
-            // Close the Renderer
-            pqs.isBuildingMaps = false;
-            pqs.isFakeBuild = false;
-        }
-
-        internal static void ExportPQSMap(ref Texture2D texture, string folder, string fileName)
-        {
-            Directory.CreateDirectory(exportFolder + folder);
-            File.WriteAllBytes(exportFolder + folder + fileName, texture.EncodeToPNG());
-        }
-
-        internal static void CleanUp()
-        {
-            // CleanUp
-            UnityEngine.Object.DestroyImmediate(heightMap);
-            UnityEngine.Object.DestroyImmediate(normalMap);
-            UnityEngine.Object.DestroyImmediate(slopeMap);
-            UnityEngine.Object.DestroyImmediate(colorMap);
-            UnityEngine.Object.DestroyImmediate(oceanMap);
-            UnityEngine.Object.DestroyImmediate(biomeMap);
-            UnityEngine.Object.DestroyImmediate(satelliteMap);
-        }
-
-        static int Flip(int n)
-        {
-            if (flipV)
+            List<Tile> work = new List<Tile>();
+            foreach (int[] t in tiles)
             {
-                n = ((width / tile / 2) - 1 - (n * tile / width)) * width / tile + (n % (width / tile));
+                int position = Flip(t[2]);
+                string file = s.leaflet ? levelFolder + position % s.Columns + "/" + position / s.Columns + ".png" : "Tile" + position.ToString("D4") + ".png";
+                work.Add(new Tile { i = t[0], j = t[1], path = path, file = file });
             }
 
-            if (flipH)
+            // Never replace the files of an earlier export. All tiles of a map get the same number, so that they stay together.
+            Dictionary<string, int> numbers = new Dictionary<string, int>();
+
+            foreach (string map in writer.Folders)
             {
-                n = (n * tile / width) * width / tile + width / tile - 1 - (n % (width / tile));
-            }
+                int number = 0;
 
-            return n;
-        }
-
-        static bool Print(int current)
-        {
-            bool from = (current >= printFrom) && !(current > printTo);
-            bool to = (current <= printTo) && !(current < printFrom);
-            bool tile = printTile.Contains(current);
-
-            return from || to || tile || (printTile.Count == 0 && printFrom == null && printTo == null);
-        }
-
-        static void CalculateSlope(double[] normalMapValues, PQS pqs, int? firstY, int? lastY, ref Texture2D normalMap, ref Texture2D slopeMap)
-        {
-            double dS = pqs.radius * 2 * Math.PI / width;
-
-            for (int y = 0; y < tile; y++)
-            {
-                if (y > width / 2) break;
-
-                for (var x = 0; x < tile; x++)
+                for (int n = 0; n < work.Count; n++)
                 {
-                    // force slope = 0 at the poles
-                    if (y == firstY || y == lastY)
+                    if (runner.OutOfTime) yield return null;
+
+                    if (!File.Exists(writer.GetPath(path, map, work[n].file, number))) continue;
+
+                    number++;
+                    n = -1;
+                }
+
+                numbers[map] = number;
+                writer.SetNumber(map, number);
+            }
+
+            WriteInfo(path, numbers);
+
+            bool done = false;
+
+            if (UserSettings.UseCores && work.Count > 0)
+            {
+                int cores = Cores();
+                string reason = "only one is available";
+                SamplerSet[] sets = null;
+                long samples = (long)work.Count * tile * tileHeight;
+
+                while (cores > 1)
+                {
+                    SamplerSet original = new SamplerSet { terrain = sampler, biomes = NeedsBiomes ? s.body.BiomeMap : null };
+                    sets = TerrainCloner.Create(cores, pqs, original, snapshots, out MapSO missing, out reason);
+                    if (missing == null) break;
+
+                    // Reading a pixel of a map takes about an eighth of the time of a sample, so for small exports it isn't worth it
+                    if (snapshots.Count == 0 && TerrainCloner.CountPixels(pqs) > samples * 5)
                     {
-                        if (exportNormalMap || satelliteAny)
-                        {
-                            if (y == firstY)
-                                normalMap.SetPixel(x, y, new Color(0.5f, 0.5f, 0.5f, 0.5f));
-
-                            if (y == lastY)
-                                normalMap.SetPixel(x, y, new Color(0.5f, 0.5f, 0.5f, 0.5f));
-                        }
-
-                        if (exportSlopeMap || exportSatelliteSlope)
-                            slopeMap.SetPixel(x, y, slopeMin);
+                        reason = "copying its maps would take longer than the export";
+                        break;
                     }
-                    // otherwise calculate it from the terrain
-                    else
+
+                    MapSnapshot snapshot = MapSnapshot.Create(missing);
+                    snapshots[missing] = snapshot;
+                    foreach (object step in snapshot.Fill(missing, runner)) yield return step;
+                }
+
+                if (sets == null)
+                {
+                    Debug.LOG("MapGenerator", s.body.name + " uses one thread: " + reason + ".");
+                }
+                else
+                {
+                    Debug.LOG("MapGenerator", s.body.name + " uses " + cores + " threads.");
+                    threads = new MapThreads(this, sets, work);
+
+                    while (!threads.Finished)
                     {
-                        int xN = x - 1;
-                        int xP = x + 1;
-
-                        int yN = y - 1;
-                        int yP = y + 1;
-
-                        // shift all by one since `normalMapValues` has an extra frame of 1 pixel
-                        double dX = normalMapValues[((y + 1) * (tile + 2)) + (xP + 1)] - normalMapValues[((y + 1) * (tile + 2)) + (xN + 1)];
-                        double dY = normalMapValues[((yP + 1) * (tile + 2)) + (x + 1)] - normalMapValues[((yN + 1) * (tile + 2)) + (x + 1)];
-
-                        if (exportNormalMap || satelliteAny)
-                        {
-                            double slopeX = (1 + dX / Math.Pow(dX * dX + dS * dS, 0.5) * normalStrength) / 2;
-                            double slopeY = (1 - dY / Math.Pow(dY * dY + dS * dS, 0.5) * normalStrength) / 2;
-
-                            normalMap.SetPixel(x, y, new Color((float)slopeY, (float)slopeY, (float)slopeY, (float)slopeX));
-                        }
-
-                        if (exportSlopeMap || exportSatelliteSlope)
-                        {
-                            Vector3d vX = new Vector3d(dS, 0, dX);
-                            Vector3d vY = new Vector3d(0, dS, dY);
-
-                            Vector3d n = Vector3d.Cross(vX, vY);
-
-                            double slope = Vector3d.Angle(new Vector3d(0, 0, 1), n) / 90d;
-
-                            if (slope > 1) slope = 2 - slope;
-
-                            slopeMap.SetPixel(x, y, Color.Lerp(slopeMin, slopeMax, (float)slope));
-                        }
+                        progress = threads.Progress;
+                        yield return null;
                     }
+
+                    done = threads.Error == null;
+
+                    if (!done)
+                    {
+                        Check();
+                        Debug.LOG("MapGenerator", "WARNING - Starting again with one thread. " + threads.Error);
+                        writer.Dispose();
+                        writer = new MapWriter(s, sampler?.radius ?? s.body.Radius, sampler?.radiusDelta ?? 0, keepTextures, true);
+                        foreach (KeyValuePair<string, int> pair in numbers) writer.SetNumber(pair.Key, pair.Value);
+                    }
+
+                    threads = null;
+                }
+            }
+
+            for (int n = 0; n < work.Count && !done; n++)
+            {
+                while (!writer.TryStartTile(work[n].path, work[n].file)) { Check(); if (runner.OutOfTime) yield return null; }
+
+                foreach (object step in SampleTile(runner, new TileSampler(this, work[n]), (double)n / work.Count, 1.0 / work.Count))
+                {
+                    Check();
+                    yield return step;
+                }
+            }
+
+            writer.Complete();
+            while (!writer.Finished) yield return null;
+            Check();
+
+            if (writer.Outside > 0 && (s.heightMap || s.AnyVertexHeightMap))
+                warning = "The body is higher or lower than it claims to be, which was cut off at " + writer.Outside + " points.";
+
+            speed[SpeedKey(s)] = (double)tiles.Count * tile * tileHeight / Math.Max(0.001, runner.Elapsed.TotalSeconds);
+            progress = 1;
+        }
+
+        bool NeedsBiomes
+        {
+            get { return s.biomeMap || s.satelliteBiome; }
+        }
+
+        static int Cores()
+        {
+            int all = Environment.ProcessorCount;
+            int time = UserSettings.FrameTime;
+            return Math.Max(1, time < 30 ? all / 4 : time < 150 ? all / 2 : all - 2);
+        }
+
+        void Check()
+        {
+            if (writer.Error != null) throw new Exception("Couldn't write the maps: " + writer.Error.Message, writer.Error);
+        }
+
+        /// <summary> Samples a tile on the main thread, a bit in every frame. </summary>
+        IEnumerable SampleTile(JobRunner runner, TileSampler samples, double startProgress, double tileProgress)
+        {
+            sampler?.Open();
+
+            for (int n = 0; n < samples.rows; n++)
+            {
+                MapRow row = writer.GetRow();
+                samples.StartRow(row, n);
+
+                for (int x = samples.firstX; x < samples.lastX; x += samplesPerCheck)
+                {
+                    if (runner.OutOfTime)
+                    {
+                        progress = startProgress + tileProgress * (n + (double)x / s.Tile) / samples.rows;
+                        sampler?.Close();
+                        yield return null;
+                        sampler?.Open();
+                    }
+
+                    samples.Sample(sampler, s.body.BiomeMap, row, x, Math.Min(x + samplesPerCheck, samples.lastX));
+                }
+
+                while (!writer.TryAdd(row))
+                {
+                    if (!runner.OutOfTime && writer.Error == null) continue;
+
+                    sampler?.Close();
+                    yield return null;
+                    sampler?.Open();
+                }
+            }
+
+            sampler?.Close();
+        }
+
+        sealed class Tile
+        {
+            internal int i;
+            internal int j;
+            internal string path;
+            internal string file;
+        }
+
+        /// <summary> Knows where the pixels of a tile are, and what has to be sampled there. Several threads can use it at once. </summary>
+        sealed class TileSampler
+        {
+            readonly MapGenerator map;
+            readonly MapSettings s;
+            readonly int j;
+            readonly int width;
+            readonly int tile;
+            readonly int tileHeight;
+            readonly int border;
+            readonly bool anyTerrain, anyHeight, anyColor, anyLevel, anyBiome;
+            readonly double radius, radiusMin, radiusDelta;
+
+            // All pixels of a column share their longitude
+            readonly double[] lonRad;
+            readonly double[] cosLon;
+            readonly double[] sinLon;
+
+            internal readonly int rows;
+            internal readonly int firstX;
+            internal readonly int lastX;
+
+            internal TileSampler(MapGenerator map, Tile target)
+            {
+                this.map = map;
+                s = map.s;
+                j = target.j;
+                width = s.Width;
+                tile = s.Tile;
+                tileHeight = s.TileHeight;
+                border = map.writer.NeedsBorder ? 1 : 0;
+                rows = tileHeight + 2 * border;
+                firstX = -border;
+                lastX = tile + border;
+
+                anyTerrain = map.sampler != null;
+                anyHeight = s.heightMap || s.AnyVertexHeightMap || map.writer.NeedsBorder;
+                anyColor = s.colorMap || s.satelliteMap;
+                anyLevel = anyColor || s.oceanMap;
+                anyBiome = map.NeedsBiomes;
+
+                if (anyTerrain)
+                {
+                    radius = map.sampler.radius;
+                    radiusMin = map.sampler.radiusMin;
+                    radiusDelta = map.sampler.radiusDelta;
+                }
+
+                lonRad = new double[tile + 2];
+                cosLon = new double[tile + 2];
+                sinLon = new double[tile + 2];
+
+                for (int x = -1; x < tile + 1; x++)
+                {
+                    double lon = ((target.i + x + s.FlipShift) * 360d / width + s.LONoffset) % 360d - 180d;
+                    lon = ((lon % 360) + 360) % 360;
+
+                    lonRad[x + 1] = lon * Math.PI / 180d;
+                    cosLon[x + 1] = Math.Cos(lon * (Math.PI / 180d));
+                    sinLon[x + 1] = Math.Sin(lon * (Math.PI / 180d));
+                }
+            }
+
+            /// <param name="n"> The rows of a PNG start at the top. </param>
+            internal void StartRow(MapRow row, int n)
+            {
+                int y = s.flipV ? n - border : tileHeight - 1 + border - n;
+                double lat = map.Latitude(j + y, width);
+
+                row.y = y;
+                row.outside = 0;
+                row.lat = lat;
+                row.cosLat = Math.Cos(lat * (Math.PI / 180d));
+                row.sinLat = Math.Sin(lat * (Math.PI / 180d));
+                row.pole = map.Latitude(j + y - 1, width) - lat > 90 || lat - map.Latitude(j + y + 1, width) > 90;
+            }
+
+            internal void Sample(TerrainSampler sampler, CBAttributeMapSO biomes, MapRow row, int from, int to)
+            {
+                bool rowInside = row.y > -1 && row.y < tileHeight;
+                double cosLat = row.cosLat;
+                double sinLat = row.sinLat;
+
+                for (int x = from; x < to; x++)
+                {
+                    bool inside = rowInside && x > -1 && x < tile;
+
+                    if (anyTerrain)
+                    {
+                        double height = sampler.Height(new Vector3d(cosLat * cosLon[x + 1], sinLat, cosLat * sinLon[x + 1]).normalized);
+
+                        if (anyHeight)
+                        {
+                            double value = (!s.oceanFloor && height < radius ? radius : height) - radiusMin;
+                            value = radiusDelta > 0 ? value / radiusDelta : 0;
+                            if (inside && (value < -1e-9 || value > 1 + 1e-9)) row.outside++;
+                            row.height[x + 1] = value < 0 ? 0 : value > 1 ? 1 : value;
+                        }
+
+                        if (anyColor && inside)
+                            row.color[x] = sampler.Color(out height);
+
+                        if (anyLevel && inside)
+                            row.level[x] = (sbyte)(height > radius ? 1 : height < radius ? -1 : 0);
+                    }
+
+                    if (anyBiome && inside)
+                        row.biome[x] = biomes.GetAtt(row.lat * Math.PI / 180d, lonRad[x + 1]).mapColor;
                 }
             }
         }
 
-        internal static void CreateSatelliteMap(ref Texture2D baseMap, ref Texture2D normalMap, ref Texture2D satelliteMap)
+        /// <summary> Samples the rows of all tiles on several threads, and hands them to the writer in order. </summary>
+        sealed class MapThreads : IDisposable
         {
-            for (int y = 0; y < satelliteMap.height; y++)
+            readonly MapGenerator map;
+            readonly List<Tile> tiles;
+            readonly TileSampler[] samplers;
+            readonly Thread[] threads;
+            readonly int rowsPerTile;
+            readonly long total;
+
+            // Rows that are done, but still have to wait for an earlier one
+            readonly MapRow[] ready;
+            readonly object key = new object();
+            long taken = 0;
+            long delivered = 0;
+            volatile bool stop = false;
+            volatile Exception error = null;
+
+            internal Exception Error { get { return error; } }
+            internal bool Finished { get { foreach (Thread thread in threads) if (thread.IsAlive) return false; return true; } }
+            internal double Progress { get { return (double)Interlocked.Read(ref delivered) / total; } }
+
+            internal MapThreads(MapGenerator map, SamplerSet[] sets, List<Tile> tiles)
             {
-                for (int x = 0; x < satelliteMap.width; x++)
+                this.map = map;
+                this.tiles = tiles;
+                samplers = new TileSampler[tiles.Count];
+                samplers[0] = new TileSampler(map, tiles[0]);
+                rowsPerTile = samplers[0].rows;
+                total = (long)rowsPerTile * tiles.Count;
+                ready = new MapRow[sets.Length * 4];
+                threads = new Thread[sets.Length];
+
+                for (int i = 0; i < sets.Length; i++)
                 {
-                    float shadow = normalMap.GetPixel(x, y).a - 0.5f;
-                    satelliteMap.SetPixel(x, y, Color.Lerp(baseMap.GetPixel(x, y), shadow > 0 ? Color.black : Color.white, Math.Abs(shadow)));
+                    SamplerSet set = sets[i];
+                    threads[i] = new Thread(() => Work(set)) { IsBackground = true, Name = "SigmaCartographer " + i, Priority = System.Threading.ThreadPriority.BelowNormal };
+                }
+
+                foreach (Thread thread in threads) thread.Start();
+            }
+
+            void Work(SamplerSet set)
+            {
+                try
+                {
+                    while (!stop)
+                    {
+                        long number;
+                        TileSampler samples;
+
+                        lock (key)
+                        {
+                            // Don't get too far ahead of the slowest row
+                            while (!stop && taken < total && taken >= delivered + ready.Length) Monitor.Wait(key, 100);
+                            if (stop || taken >= total) return;
+
+                            number = taken++;
+                            int tile = (int)(number / rowsPerTile);
+                            samples = samplers[tile] ?? (samplers[tile] = new TileSampler(map, tiles[tile]));
+                        }
+
+                        MapRow row = map.writer.GetRow();
+                        samples.StartRow(row, (int)(number % rowsPerTile));
+
+                        for (int x = samples.firstX; x < samples.lastX && !stop; x += 256)
+                            samples.Sample(set.terrain, set.biomes, row, x, Math.Min(x + 256, samples.lastX));
+
+                        lock (key)
+                        {
+                            ready[number % ready.Length] = row;
+                            Deliver();
+                            Monitor.PulseAll(key);
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                    stop = true;
                 }
             }
+
+            void Deliver()
+            {
+                while (!stop && delivered < total)
+                {
+                    int slot = (int)(delivered % ready.Length);
+                    MapRow row = ready[slot];
+                    if (row == null) return;
+
+                    int tile = (int)(delivered / rowsPerTile);
+
+                    if (delivered % rowsPerTile == 0)
+                    {
+                        while (!stop && !map.writer.TryStartTile(tiles[tile].path, tiles[tile].file)) StopOnError();
+                        if (tile > 0) samplers[tile - 1] = null;
+                    }
+
+                    while (!stop && !map.writer.TryAdd(row)) StopOnError();
+
+                    ready[slot] = null;
+                    Interlocked.Increment(ref delivered);
+                }
+
+                StopOnError();
+            }
+
+            void StopOnError()
+            {
+                if (map.writer.Error == null) return;
+                error = map.writer.Error;
+                stop = true;
+            }
+
+            public void Dispose()
+            {
+                stop = true;
+                foreach (Thread thread in threads) thread.Join(5000);
+            }
+        }
+
+        double Latitude(int y, int width)
+        {
+            double lat = (y * 360d / width - s.LAToffset) % 180d - 90d;
+            return lat < -90 ? lat + 180 : lat;
+        }
+
+        /// <summary> Finds the place of a tile once the whole map is flipped. </summary>
+        int Flip(int n)
+        {
+            int columns = s.Columns;
+            int column = n % columns;
+            int row = n / columns;
+
+            if (s.flipV) row = s.Rows - 1 - row;
+            if (s.flipH) column = columns - 1 - column;
+
+            return row * columns + column;
+        }
+
+        void WriteInfo(string path, Dictionary<string, int> numbers)
+        {
+            if (s.heightMap)
+            {
+                PQS pqs = s.body.pqsController;
+                WriteInfo(path, "HeightMap/", numbers, new[]
+                {
+                    "HeightMap info",
+                    "",
+                    "Body = " + s.body.transform.name,
+                    "deformity = " + pqs.radiusDelta,
+                    "offset = " + (pqs.radiusMin - pqs.radius)
+                });
+            }
+
+            if (s.vertexHeightMap16) WriteVertexHeightInfo(path, "VertexHeightMap16", numbers);
+            if (s.vertexHeightMap24) WriteVertexHeightInfo(path, "VertexHeightMap24", numbers);
+
+            if (s.biomeMap)
+            {
+                List<string> lines = new List<string> { "BiomeMap info", "", "Body = " + s.body.transform.name };
+                foreach (CBAttributeMapSO.MapAttribute biome in s.body.BiomeMap.Attributes)
+                    lines.Add("Biome =\t" + biome.name + "\t" + biome.mapColor);
+
+                WriteInfo(path, "BiomeMap/", numbers, lines.ToArray());
+            }
+        }
+
+        /// <summary> Ready to be pasted into the PQS of a Kopernicus config. </summary>
+        void WriteVertexHeightInfo(string path, string mod, Dictionary<string, int> numbers)
+        {
+            string map = mod + "/";
+            PQS pqs = s.body.pqsController;
+            string file = writer.GetPath(path, map, "Tile0000.png", numbers[map]);
+
+            WriteInfo(path, map, numbers, new[]
+            {
+                mod + " info",
+                "",
+                "Body = " + s.body.transform.name,
+                "",
+                "The map contains the complete terrain. Use it instead of the other mods that change the height, not together with them.",
+                "",
+                mod,
+                "{",
+                "    map = " + file.Substring(file.IndexOf("GameData/") + 9),
+                "    offset = " + Utility.Print(pqs.radiusMin - pqs.radius),
+                "    deformity = " + Utility.Print(pqs.radiusDelta),
+                "    scaleDeformityByRadius = False",
+                "    order = 10",
+                "    enabled = True",
+                "}"
+            });
+        }
+
+        void WriteInfo(string path, string map, Dictionary<string, int> numbers, string[] lines)
+        {
+            string file = writer.GetPath(path, map, "Info.txt", numbers[map]);
+
+            // More tiles or another zoom level for the same map don't need another copy
+            if (File.Exists(file) && File.ReadAllLines(file).SequenceEqual(lines)) return;
+
+            file = Utility.FreePath(file);
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllLines(file, lines);
+        }
+
+        internal override void CleanUp()
+        {
+            threads?.Dispose();
+            threads = null;
+            sampler?.Close();
+            writer?.Dispose();
+            writer = null;
+
+            foreach (MapSnapshot snapshot in snapshots.Values) UnityEngine.Object.Destroy(snapshot);
+            snapshots.Clear();
         }
     }
 }

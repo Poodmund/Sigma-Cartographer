@@ -293,10 +293,27 @@ namespace SigmaCartographerPlugin
 
                 renderCamera.targetTexture = renderTex;
 
-                if (shader == null)
-                    renderCamera.Render();
-                else
-                    renderCamera.RenderWithShader(shader, replacementTag ?? String.Empty);
+                // The lights of the current scene would make the result depend on where you are
+                List<Light> otherLights = new List<Light>();
+                foreach (Light other in UnityEngine.Object.FindObjectsOfType<Light>())
+                {
+                    if (other == light || !other.enabled) continue;
+                    other.enabled = false;
+                    otherLights.Add(other);
+                }
+
+                try
+                {
+                    if (shader == null)
+                        renderCamera.Render();
+                    else
+                        renderCamera.RenderWithShader(shader, replacementTag ?? String.Empty);
+                }
+                finally
+                {
+                    foreach (Light other in otherLights)
+                        other.enabled = true;
+                }
 
                 renderCamera.targetTexture = null;
 

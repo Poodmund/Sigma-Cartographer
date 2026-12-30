@@ -1,4 +1,5 @@
-﻿using UnityEngine;
+﻿using System.Collections.Generic;
+using UnityEngine;
 
 
 namespace SigmaCartographerPlugin
@@ -8,33 +9,16 @@ namespace SigmaCartographerPlugin
     {
         void Start()
         {
-            ConfigNode[] maps = UserSettings.ConfigNode.GetNodes("Maps");
+            // On the runner, because this object is gone as soon as the scene changes
+            JobRunner.Instance.StartCoroutine(DebugMenu.Register());
 
-            for (int i = 0; i < maps.Length; i++)
-            {
-                MapGenerator.LoadSettings(maps[i]);
+            if (!UserSettings.AutoRun) return;
 
-                if (!MapGenerator.exportAny && !MapGenerator.exportBiomeMap) continue;
+            List<Job> jobs = Job.FromSettings(UserSettings.Loaded);
+            Debug.LOG("Cartographer", "autoRun is on, starting " + jobs.Count + " jobs.");
 
-                MapGenerator.GeneratePQSMaps();
-                MapGenerator.CleanUp();
-            }
-
-            ConfigNode[] pics = UserSettings.ConfigNode.GetNodes("Render");
-
-            for (int i = 0; i < pics.Length; i++)
-            {
-                PlanetRenderer.LoadSettings(pics[i]);
-                PlanetRenderer.RenderPlanet();
-                MapGenerator.CleanUp();
-            }
-
-            ConfigNode[] info = UserSettings.ConfigNode.GetNodes("Info");
-
-            for (int i = 0; i < info.Length; i++)
-            {
-                BodyInfo.GetInfo(info[i]);
-            }
+            foreach (Job job in jobs)
+                JobRunner.Instance.Add(job);
         }
     }
 }

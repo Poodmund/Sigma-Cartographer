@@ -1,62 +1,71 @@
 ﻿using System;
+using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using System.IO;
+using System.Linq;
 
 
 namespace SigmaCartographerPlugin
 {
-    internal static class BodyInfo
+    /// <summary> Finds the highest and lowest points of a body, its average elevation and how much of it is under water. </summary>
+    internal class BodyInfo : Job
     {
-        static double definition = 0.5;
-        static string[] text = new string[16];
+        const int candidates = 100;
 
-        internal static void GetInfo(ConfigNode bodyInfo)
+        readonly double definition = 0.5;
+        readonly List<string> names;
+
+        internal BodyInfo(ConfigNode node) : this(node.GetValues("body"), TryParse.Double(node.GetValue("definition"), out double value) ? value : 0.5)
         {
-            List<string> info = null;
-
-            if (bodyInfo != null)
-            {
-                info = info ?? new List<string>();
-
-                if (!double.TryParse(bodyInfo.GetValue("definition"), out definition))
-                {
-                    definition = 0.5;
-                }
-
-                string[] body = bodyInfo.GetValues("body");
-
-                for (int i = 0; i < body.Length; i++)
-                {
-                    if (!info.Contains(body[i]))
-                        info.Add(body[i]);
-                }
-            }
-
-            if (info != null)
-            {
-                int n = info.Count;
-
-                if (n == 0)
-                {
-                    info = FlightGlobals.Bodies.Select(p => p.transform.name).ToList();
-                    n = info.Count();
-                }
-
-                for (int i = 0; i < n; i++)
-                {
-                    string bodyName = info[i];
-                    CelestialBody body = FlightGlobals.Bodies.FirstOrDefault(p => p.transform.name == bodyName);
-
-                    if (body?.pqsController != null)
-                        FirstPass(body);
-                }
-            }
         }
 
-        static void FirstPass(CelestialBody body)
+        /// <param name="bodies"> The internal names of the bodies, or nothing for all of them. </param>
+        /// <param name="definition"> The distance between samples, in degrees. </param>
+        internal BodyInfo(IEnumerable<string> bodies, double definition)
         {
-            List<LLA> ALL = new List<LLA>();
+            names = bodies.Distinct().ToList();
+            this.definition = definition > 0 ? Math.Max(0.01, Math.Min(definition, 10)) : 0.5;
+            title = (names.Count == 0 ? "All bodies" : string.Join(", ", names.ToArray())) + ": info (every " + Utility.Print(this.definition) + "°)";
+        }
+
+        internal override ConfigNode ToNode()
+        {
+            ConfigNode node = new ConfigNode("Info");
+            foreach (string name in names) node.AddValue("body", name);
+            node.AddValue("definition", Utility.Print(definition));
+            return node;
+        }
+
+        internal override IEnumerator Run(JobRunner runner)
+        {
+            List<CelestialBody> bodies = new List<CelestialBody>();
+
+            foreach (string name in names)
+            {
+                CelestialBody body = Utility.FindBody(name);
+                if (body == null) Debug.LOG("BodyInfo", "WARNING - There is no body called '" + name + "'.");
+                else bodies.Add(body);
+            }
+
+            if (names.Count == 0) bodies.AddRange(FlightGlobals.Bodies);
+            bodies.RemoveAll(b => b.pqsController == null);
+            if (bodies.Count == 0) throw new Exception("None of these bodies has a surface.");
+
+            for (int i = 0; i < bodies.Count; i++)
+            {
+                folder = Utility.BodyFolder(bodies[i]);
+
+                foreach (object step in Measure(runner, bodies[i], (double)i / bodies.Count, 1.0 / bodies.Count))
+                    yield return step;
+            }
+
+            progress = 1;
+        }
+
+        IEnumerable Measure(JobRunner runner, CelestialBody body, double startProgress, double bodyProgress)
+        {
+            Best lowest = new Best(false);
+            Best highest = new Best(true);
 
             double terrain = 0;
             double surface = 0;
@@ -68,7 +77,8 @@ namespace SigmaCartographerPlugin
                 {
                     double ALT = body.TerrainAltitude(LAT, LON, true);
 
-                    ALL.Add(new LLA(LAT, LON, ALT));
+                    lowest.Add(LAT, LON, ALT);
+                    highest.Add(LAT, LON, ALT);
 
                     if (ALT == 0) continue;
 
@@ -77,127 +87,120 @@ namespace SigmaCartographerPlugin
                     terrain += ALT * area;
 
                     if (ALT > 0)
-                    {
                         surface += ALT * area;
-                    }
                     else
-                    {
                         underwater += area;
-                    }
-                }
-            }
 
-            Lowest(body, definition, ALL.OrderBy(v => v.alt).Take(100));
-            Highest(body, definition, ALL.OrderByDescending(v => v.alt).Take(100));
-            Print(body, terrain, surface, underwater);
-        }
-
-        static void Lowest(CelestialBody body, double delta, IEnumerable<LLA> ALL)
-        {
-            if (delta > 0.0001)
-            {
-                List<LLA> BEST = new List<LLA>();
-
-                int n = ALL.Count();
-
-                for (int i = 0; i < n; i++)
-                {
-                    LLA LatLon = ALL.ElementAt(i);
-
-                    for (double LON = LatLon.lon - delta / 2; LON <= LatLon.lon + delta / 2; LON += delta / 10)
+                    if (runner.OutOfTime)
                     {
-                        for (double LAT = LatLon.lat - delta / 2; LAT <= LatLon.lat + delta / 2; LAT += delta / 10)
-                        {
-                            double ALT = body.TerrainAltitude(LAT, LON, true);
-                            BEST.Add(new LLA(LAT, LON, ALT));
-                        }
+                        progress = startProgress + bodyProgress * 0.8 * (LON + 180) / 360;
+                        yield return null;
                     }
                 }
-
-                Lowest(body, delta / 10, BEST.OrderBy(v => v.alt).Take(100));
             }
-            else
+
+            // Look closer and closer around the best candidates
+            for (double delta = definition; delta > 0.0001; delta /= 10)
             {
-                LLA BEST = ALL.OrderBy(v => v.alt).FirstOrDefault();
-
-                text[0] = "Lowest Point";
-                text[1] = "LAT = " + BEST.lat;
-                text[2] = "LON = " + BEST.lon;
-                text[3] = "ALT = " + BEST.alt;
-                text[4] = "";
+                Best next = new Best(false);
+                foreach (object step in Refine(runner, body, lowest, next, delta)) yield return step;
+                lowest = next;
             }
-        }
 
-        static void Highest(CelestialBody body, double delta, IEnumerable<LLA> ALL)
-        {
-            if (delta > 0.001)
+            progress = startProgress + bodyProgress * 0.9;
+
+            for (double delta = definition; delta > 0.001; delta /= 10)
             {
-                List<LLA> BEST = new List<LLA>();
-
-                int n = ALL.Count();
-
-                for (int i = 0; i < n; i++)
-                {
-                    LLA LatLon = ALL.ElementAt(i);
-
-                    for (double LON = LatLon.lon - delta / 2; LON <= LatLon.lon + delta / 2; LON += delta / 10)
-                    {
-                        for (double LAT = LatLon.lat - delta / 2; LAT <= LatLon.lat + delta / 2; LAT += delta / 10)
-                        {
-                            double ALT = body.TerrainAltitude(LAT, LON, true);
-                            BEST.Add(new LLA(LAT, LON, ALT));
-                        }
-                    }
-                }
-
-                Highest(body, delta / 10, BEST.OrderByDescending(v => v.alt).Take(100));
+                Best next = new Best(true);
+                foreach (object step in Refine(runner, body, highest, next, delta)) yield return step;
+                highest = next;
             }
-            else
+
+            progress = startProgress + bodyProgress;
+
+            List<string> text = new List<string>
             {
-                LLA BEST = ALL.OrderByDescending(v => v.alt).FirstOrDefault();
-
-                text[5] = "Highest Point";
-                text[6] = "LAT = " + BEST.lat;
-                text[7] = "LON = " + BEST.lon;
-                text[8] = "ALT = " + BEST.alt;
-                text[9] = "";
-            }
-        }
-
-        static void Print(CelestialBody body, double terrain, double surface, double underwater)
-        {
-            text[10] = "Average Elevation";
-            text[11] = "Terrain = " + terrain;
+                "Lowest Point",
+                "LAT = " + lowest.points[0].lat,
+                "LON = " + lowest.points[0].lon,
+                "ALT = " + lowest.points[0].alt,
+                "",
+                "Highest Point",
+                "LAT = " + highest.points[0].lat,
+                "LON = " + highest.points[0].lon,
+                "ALT = " + highest.points[0].alt,
+                "",
+                "Average Elevation",
+                "Terrain = " + terrain
+            };
 
             if (body.ocean)
             {
-                text[12] = "Surface = " + surface;
-                text[13] = "";
-                text[14] = "Water Coverage = " + Math.Round(100 * underwater, 2) + "%";
+                text.Add("Surface = " + surface);
+                text.Add("");
+                text.Add("Water Coverage = " + Math.Round(100 * underwater, 2) + "%");
             }
 
-            string path = "GameData/Sigma/Cartographer/PluginData/" + body.transform.name + "/";
-
-            Directory.CreateDirectory(path);
-            File.WriteAllLines(path + "Info.txt", text);
-        }
-    }
-
-    internal class LLA
-    {
-        internal double lat;
-        internal double lon;
-        internal double alt;
-
-        internal LLA()
-        {
+            Directory.CreateDirectory(folder);
+            File.WriteAllLines(Utility.FreePath(folder + "Info.txt"), text.ToArray());
         }
 
-        internal LLA(double lat, double lon, double alt)
+        static IEnumerable Refine(JobRunner runner, CelestialBody body, Best from, Best to, double delta)
         {
-            this.lat = lat;
-            this.lon = lon;
-            this.alt = alt;
+            for (int i = 0; i < from.points.Count; i++)
+            {
+                LLA point = from.points[i];
+
+                for (double LON = point.lon - delta / 2; LON <= point.lon + delta / 2; LON += delta / 10)
+                {
+                    for (double LAT = point.lat - delta / 2; LAT <= point.lat + delta / 2; LAT += delta / 10)
+                        to.Add(LAT, LON, body.TerrainAltitude(LAT, LON, true));
+
+                    if (runner.OutOfTime) yield return null;
+                }
+            }
+        }
+
+        /// <summary> Keeps the best points in order, without having to remember all others. </summary>
+        sealed class Best
+        {
+            internal readonly List<LLA> points = new List<LLA>(candidates + 1);
+            readonly bool highest;
+
+            internal Best(bool highest)
+            {
+                this.highest = highest;
+            }
+
+            internal void Add(double lat, double lon, double alt)
+            {
+                int i = points.Count;
+                if (i == candidates && !Beats(alt, points[i - 1].alt)) return;
+
+                while (i > 0 && Beats(alt, points[i - 1].alt)) i--;
+
+                points.Insert(i, new LLA(lat, lon, alt));
+                if (points.Count > candidates) points.RemoveAt(candidates);
+            }
+
+            bool Beats(double a, double b)
+            {
+                return highest ? a > b : a < b;
+            }
+        }
+
+        struct LLA
+        {
+            internal readonly double lat;
+            internal readonly double lon;
+            internal readonly double alt;
+
+            internal LLA(double lat, double lon, double alt)
+            {
+                this.lat = lat;
+                this.lon = lon;
+                this.alt = alt;
+            }
         }
     }
 }
