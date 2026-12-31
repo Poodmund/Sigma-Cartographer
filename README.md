@@ -119,6 +119,17 @@ If you change `flipH` or `LONoffset`, your values apply to all maps. Use `flipH 
 `printTile`, `printFrom` and `printTo` use the numbers in the names of the files.
 
 
+## Normal maps
+
+Normal maps are made to be saved as DXT5nm, which moves the red channel to alpha. That is the format of the game's own textures.
+
+- **Red** is brighter where the ground faces the right side of the image. On flipped maps, that is the west of the body.
+- **Green** is brighter where the ground faces north.
+- **Blue** is white. There is no alpha channel.
+
+Flat ground is 0.5 (128 with 8 bits) in red and green. On bodies with an ocean, everything below sea level is flat.
+
+
 ## Leaflet
 
 Use `level` instead of `width` to export one zoom level:

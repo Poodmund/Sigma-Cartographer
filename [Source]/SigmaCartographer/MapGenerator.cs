@@ -136,7 +136,7 @@ namespace SigmaCartographerPlugin
             bool anyTerrain = s.AnyTerrain;
             PQS pqs = s.body.pqsController;
             if (anyTerrain) sampler = new TerrainSampler(pqs);
-            writer = new MapWriter(s, sampler?.radius ?? s.body.Radius, sampler?.radiusDelta ?? 0, keepTextures, false);
+            writer = new MapWriter(s, sampler?.radius ?? s.body.Radius, sampler?.radiusMin ?? s.body.Radius, sampler?.radiusDelta ?? 0, keepTextures, false);
 
             // List the tiles from the north west to the south east
             List<int[]> tiles = new List<int[]>();
@@ -232,7 +232,7 @@ namespace SigmaCartographerPlugin
                         Check();
                         Debug.LOG("MapGenerator", "WARNING - Starting again with one thread. " + threads.Error);
                         writer.Dispose();
-                        writer = new MapWriter(s, sampler?.radius ?? s.body.Radius, sampler?.radiusDelta ?? 0, keepTextures, true);
+                        writer = new MapWriter(s, sampler?.radius ?? s.body.Radius, sampler?.radiusMin ?? s.body.Radius, sampler?.radiusDelta ?? 0, keepTextures, true);
                         foreach (KeyValuePair<string, int> pair in numbers) writer.SetNumber(pair.Key, pair.Value);
                     }
 

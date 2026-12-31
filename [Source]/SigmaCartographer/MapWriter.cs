@@ -58,12 +58,14 @@ namespace SigmaCartographerPlugin
         readonly double radiusDelta;
         readonly double dS;
         readonly bool slopes;
+        readonly bool forRender;
+        readonly double seaLevel;        // as a part of the height range
         readonly bool replace;
         readonly Color[] gradientColor;
         readonly double[] gradientKey;
 
         readonly bool grayscale;
-        readonly Map vertexHeight16, vertexHeight24, height, normal, slope, color, ocean, biome, satHeight, satSlope, satMap, satBiome;
+        readonly Map vertexHeight16, vertexHeight24, height, normal, relief, slope, color, ocean, biome, satHeight, satSlope, satMap, satBiome;
         readonly List<Map> maps = new List<Map>();
 
         readonly BlockingCollection<object> queue = new BlockingCollection<object>(queueSize);
@@ -88,7 +90,7 @@ namespace SigmaCartographerPlugin
 
         /// <param name="keepTextures"> Also keeps the pixels of the last tile in memory. </param>
         /// <param name="replace"> Replaces files, for a second attempt at the same export. </param>
-        internal MapWriter(MapSettings settings, double radius, double radiusDelta, bool keepTextures, bool replace)
+        internal MapWriter(MapSettings settings, double radius, double radiusMin, double radiusDelta, bool keepTextures, bool replace)
         {
             this.replace = replace;
             s = settings;
@@ -96,6 +98,8 @@ namespace SigmaCartographerPlugin
             tileHeight = s.TileHeight;
             this.radiusDelta = radiusDelta;
             dS = radius * 2 * Math.PI / s.Width;
+            forRender = keepTextures;
+            seaLevel = s.body.ocean && radiusDelta > 0 ? (radius - radiusMin) / radiusDelta : double.NegativeInfinity;
             slopes = s.normalMap || s.slopeMap || s.AnySatellite;
 
             gradientKey = new double[s.altitudeColor.Count];
@@ -111,7 +115,8 @@ namespace SigmaCartographerPlugin
             grayscale = deep && !s.satelliteHeight && s.altitudeColor.SequenceEqual(MapSettings.DefaultAltitudeColor());
 
             height = Create(s.heightMap, s.satelliteHeight, "HeightMap/", grayscale ? 1 : 4, deep, keepTextures);
-            normal = Create(s.normalMap, s.AnySatellite, "NormalMap/", 4, deep, keepTextures);
+            normal = Create(s.normalMap, false, "NormalMap/", forRender ? 4 : 3, deep, keepTextures);
+            relief = Create(false, s.AnySatellite, "", 4, deep, false);      // shades the satellite maps
             slope = Create(s.slopeMap, s.satelliteSlope, "SlopeMap/", 3, deep, keepTextures);
             color = Create(s.colorMap, s.satelliteMap, "ColorMap/", 4, deep, keepTextures);
             ocean = Create(s.oceanMap, false, "OceanMap/", 4, deep, keepTextures);
@@ -472,7 +477,8 @@ namespace SigmaCartographerPlugin
                 // Force slope = 0 at the poles
                 if (row.pole)
                 {
-                    if (normal != null) Set(normal, x, new Color(0.5f, 0.5f, 0.5f, 0.5f));
+                    if (normal != null) Set(normal, x, forRender ? new Color(0.5f, 0.5f, 0.5f, 0.5f) : flatNormal);
+                    if (relief != null) Set(relief, x, new Color(0.5f, 0.5f, 0.5f, 0.5f));
                     if (slope != null) Set(slope, x, s.slopeMin);
                     continue;
                 }
@@ -480,11 +486,14 @@ namespace SigmaCartographerPlugin
                 double dX = heights[x + 2] * radiusDelta - heights[x] * radiusDelta;
                 double dY = north.height[x + 1] * radiusDelta - south.height[x + 1] * radiusDelta;
 
+                if (relief != null) DrawRelief(relief, x, dX, dY);
+
                 if (normal != null)
                 {
-                    float slopeX = (float)((1 + dX / Math.Sqrt(dX * dX + dS * dS) * s.normalStrength) / 2);
-                    float slopeY = (float)((1 - dY / Math.Sqrt(dY * dY + dS * dS) * s.normalStrength) / 2);
-                    Set(normal, x, new Color(slopeY, slopeY, slopeY, slopeX));
+                    if (forRender)
+                        DrawRelief(normal, x, dX, dY);
+                    else
+                        DrawNormal(x, heights, south.height[x + 1], north.height[x + 1]);
                 }
 
                 if (slope != null)
@@ -495,6 +504,39 @@ namespace SigmaCartographerPlugin
                     Set(slope, x, Color.Lerp(s.slopeMin, s.slopeMax, (float)angle));
                 }
             }
+        }
+
+        void DrawRelief(Map map, int x, double dX, double dY)
+        {
+            float slopeX = Slope(dX);
+            float slopeY = Slope(-dY);
+            Set(map, x, new Color(slopeY, slopeY, slopeY, slopeX));
+        }
+
+        static readonly Color flatNormal = new Color(0.5f, 0.5f, 1);
+
+        /// <summary>
+        /// Ready to be saved as DXT5nm, which moves red to alpha: red is brighter where the ground faces the right side of the image, green where it faces north.
+        /// The right side is the west on flipped maps, such as the textures of the game. Blue is white, and the sea is flat.
+        /// Without an alpha channel, because image editors would use it as transparency.
+        /// </summary>
+        void DrawNormal(int x, double[] heights, double south, double north)
+        {
+            if (heights[x + 1] <= seaLevel)
+            {
+                Set(normal, x, flatNormal);
+                return;
+            }
+
+            // The shore ends at the surface of the water, not at the sea floor
+            double dX = Math.Max(heights[x + 2], seaLevel) * radiusDelta - Math.Max(heights[x], seaLevel) * radiusDelta;
+            double dY = Math.Max(north, seaLevel) * radiusDelta - Math.Max(south, seaLevel) * radiusDelta;
+            Set(normal, x, new Color(Slope(s.flipH ? dX : -dX), Slope(-dY), 1));
+        }
+
+        float Slope(double d)
+        {
+            return (float)((1 + d / Math.Sqrt(d * d + dS * dS) * s.normalStrength) / 2);
         }
 
         void DrawColor(MapRow row)
@@ -537,7 +579,7 @@ namespace SigmaCartographerPlugin
             for (int x = 0; x < tile; x++)
             {
                 Color result = new Color(Get(source, x, 0), Get(source, x, 1), Get(source, x, 2), 1);
-                float shadow = Get(normal, x, 3);
+                float shadow = Get(relief, x, 3);
                 shadow = (float)(shadow - 0.5f);
                 Set(target, x, Color.Lerp(result, shadow > 0 ? Color.black : Color.white, Math.Abs(shadow)));
             }
